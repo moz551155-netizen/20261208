@@ -1,4 +1,4 @@
-// 多人連線設定（請將下方網址替換為部署 server.js 後取得的 wss:// 網址；本機測試可用 ws://localhost:3000）
+// 多人連線設定（已填入部署於 Render 的 WebSocket 網址；本機測試可用 ws://localhost:3000）
 const MULTIPLAYER_SERVER_URL = 'wss://sakura-island-server.onrender.com';
 const MAX_PLAYERS = 5;
 
@@ -23,8 +23,8 @@ let cameraPitchDeg = 35, targetPitchDeg = 35;
 let cameraFocus = new THREE.Vector3(2, 1, 2), targetFocus = new THREE.Vector3(2, 1, 2);
 let isLeftDragging = false, isRightDragging = false, prevMouseX = 0, prevMouseY = 0, leftDragDistance = 0;
 
-// 手機單指觸控狀態（上方移動鏡頭、下方轉動視角、輕觸地面行走）
-let isTouching = false, touchMode = null;
+// 手機觸控狀態（單指：上方移動鏡頭、下方轉動視角、輕觸行走；雙指：捏合縮放）
+let isTouching = false, touchMode = null, isPinching = false, prevPinchDist = 0;
 let prevTouchX = 0, prevTouchY = 0, touchMoveDistance = 0, lastTouchX = 0, lastTouchY = 0;
 
 function setup() {
@@ -83,24 +83,52 @@ function setup() {
   }
 }
 
-// 綁定手機觸控事件：滑動上方移動鏡頭、滑動下方轉動視角、點擊地面行走
+// 計算兩指觸控之間的距離
+function getTouchDistance(t1, t2) {
+  return Math.hypot(t1.clientX - t2.clientX, t1.clientY - t2.clientY);
+}
+
+// 綁定手機觸控事件：雙指縮放、單指滑動上方移動鏡頭、滑動下方轉動視角、點擊地面行走
 function setupTouchControls(canvasEl) {
   canvasEl.style.touchAction = 'none';
 
   canvasEl.addEventListener('touchstart', e => {
-    if (e.touches.length !== 1) return;
-    const t = e.touches[0];
-    const h = Math.max(window.innerHeight || 1, 1);
-    isTouching = true;
-    // 螢幕下方（>= 55% 高度）轉動視角；螢幕上方（< 55% 高度）移動鏡頭
-    touchMode = t.clientY >= h * 0.55 ? 'yaw' : 'pan';
-    prevTouchX = lastTouchX = t.clientX;
-    prevTouchY = lastTouchY = t.clientY;
-    touchMoveDistance = 0;
+    if (e.touches.length === 2) {
+      // 切換為雙指縮放模式，避免誤觸地面行走或單指拖曳
+      isPinching = true;
+      isTouching = false;
+      touchMode = null;
+      touchMoveDistance = 999;
+      prevPinchDist = Math.max(getTouchDistance(e.touches[0], e.touches[1]), 1);
+      return;
+    }
+
+    if (e.touches.length === 1 && !isPinching) {
+      const t = e.touches[0];
+      const h = Math.max(window.innerHeight || 1, 1);
+      isTouching = true;
+      // 螢幕下方（>= 55% 高度）轉動視角；螢幕上方（< 55% 高度）移動鏡頭
+      touchMode = t.clientY >= h * 0.55 ? 'yaw' : 'pan';
+      prevTouchX = lastTouchX = t.clientX;
+      prevTouchY = lastTouchY = t.clientY;
+      touchMoveDistance = 0;
+    }
   }, { passive: true });
 
   canvasEl.addEventListener('touchmove', e => {
-    if (!isTouching || e.touches.length !== 1) return;
+    if (e.touches.length === 2) {
+      e.preventDefault();
+      isPinching = true;
+      isTouching = false;
+      const dist = Math.max(getTouchDistance(e.touches[0], e.touches[1]), 1);
+      const deltaDist = dist - prevPinchDist;
+      prevPinchDist = dist;
+      // 雙指張開放大（縮小 viewSize），雙指捏合縮小（放大 viewSize）
+      targetViewSize = constrain(targetViewSize - deltaDist * 0.08, 15, 75);
+      return;
+    }
+
+    if (!isTouching || isPinching || e.touches.length !== 1) return;
     e.preventDefault();
     const t = e.touches[0];
     const dx = t.clientX - prevTouchX;
@@ -124,12 +152,28 @@ function setupTouchControls(canvasEl) {
   }, { passive: false });
 
   canvasEl.addEventListener('touchend', e => {
-    if (!isTouching) return;
-    isTouching = false;
-    if (touchMoveDistance < 10) {
-      handleCanvasClickMove(lastTouchX, lastTouchY);
+    if (e.touches.length === 1 && isPinching) {
+      // 雙指放開剩下一指時，重置單指狀態，避免殘留觸發點擊行走
+      isPinching = false;
+      isTouching = false;
+      touchMode = null;
+      touchMoveDistance = 999;
+      return;
     }
-    touchMode = null;
+
+    if (e.touches.length === 0) {
+      if (isPinching) {
+        isPinching = false;
+        isTouching = false;
+        touchMode = null;
+        return;
+      }
+      if (isTouching && touchMoveDistance < 10) {
+        handleCanvasClickMove(lastTouchX, lastTouchY);
+      }
+      isTouching = false;
+      touchMode = null;
+    }
   }, { passive: true });
 }
 
@@ -377,7 +421,7 @@ function createPlayerCustomizationUI() {
         <label style="display:flex;align-items:center;gap:6px;cursor:pointer;"><input id="cfg-pet" type="checkbox" checked /> 帶著寵物</label>
       </div>
       <div style="font-size:11.5px;color:#546e7a;line-height:1.45;border-top:1px solid #eceff1;padding-top:8px;">
-        • 點擊／左鍵地面：角色移動<br/>• 滑動上方／右鍵拖曳：移動鏡頭<br/>• 滑動下方：轉動視角／L 鍵切換晝夜
+        • 點擊／左鍵地面：角色移動<br/>• 雙指捏合／滾輪：放大縮小畫面<br/>• 滑動上方移動鏡頭／滑動下方轉視角
       </div>
     </div>
   `;
