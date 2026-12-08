@@ -1,5 +1,5 @@
 // 多人連線設定（請將下方網址替換為部署 server.js 後取得的 wss:// 網址；本機測試可用 ws://localhost:3000）
-const MULTIPLAYER_SERVER_URL = 'wss://sakura-island-server.onrender.com';
+const MULTIPLAYER_SERVER_URL = 'wss://YOUR-SERVER-URL.onrender.com';
 const MAX_PLAYERS = 5;
 
 // Three.js 與互動狀態變數
@@ -11,12 +11,16 @@ let player = null, sakuraPetals = null, targetMarker = null, targetMarkerTimer =
 let wsSocket = null, myPlayerId = null;
 const remotePlayers = new Map();
 
-// 攝影機與滑鼠操作狀態
+// 攝影機與滑鼠／觸控操作狀態
 let viewSize = 36, targetViewSize = 36;
 let cameraYaw = Math.PI / 4, targetYaw = Math.PI / 4;
 let cameraPitchDeg = 35, targetPitchDeg = 35;
 let cameraFocus = new THREE.Vector3(2, 1, 2), targetFocus = new THREE.Vector3(2, 1, 2);
 let isLeftDragging = false, isRightDragging = false, prevMouseX = 0, prevMouseY = 0, leftDragDistance = 0;
+
+// 手機單指觸控狀態（上方移動鏡頭、下方轉動視角、輕觸地面行走）
+let isTouching = false, touchMode = null;
+let prevTouchX = 0, prevTouchY = 0, touchMoveDistance = 0, lastTouchX = 0, lastTouchY = 0;
 
 function setup() {
   try {
@@ -38,6 +42,7 @@ function setup() {
     renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     document.body.appendChild(renderer.domElement);
     renderer.domElement.addEventListener('contextmenu', e => e.preventDefault());
+    setupTouchControls(renderer.domElement);
 
     camera = new THREE.PerspectiveCamera(45, w / h, 0.1, 500);
     updateCameraPosition();
@@ -73,11 +78,67 @@ function setup() {
   }
 }
 
+// 綁定手機觸控事件：滑動上方移動鏡頭、滑動下方轉動視角、點擊地面行走
+function setupTouchControls(canvasEl) {
+  canvasEl.style.touchAction = 'none';
+
+  canvasEl.addEventListener('touchstart', e => {
+    if (e.touches.length !== 1) return;
+    const t = e.touches[0];
+    const h = Math.max(window.innerHeight || 1, 1);
+    isTouching = true;
+    // 螢幕下方（>= 55% 高度）轉動視角；螢幕上方（< 55% 高度）移動鏡頭
+    touchMode = t.clientY >= h * 0.55 ? 'yaw' : 'pan';
+    prevTouchX = lastTouchX = t.clientX;
+    prevTouchY = lastTouchY = t.clientY;
+    touchMoveDistance = 0;
+  }, { passive: true });
+
+  canvasEl.addEventListener('touchmove', e => {
+    if (!isTouching || e.touches.length !== 1) return;
+    e.preventDefault();
+    const t = e.touches[0];
+    const dx = t.clientX - prevTouchX;
+    const dy = t.clientY - prevTouchY;
+    touchMoveDistance += Math.hypot(t.clientX - lastTouchX, t.clientY - lastTouchY);
+    lastTouchX = t.clientX;
+    lastTouchY = t.clientY;
+    prevTouchX = t.clientX;
+    prevTouchY = t.clientY;
+
+    if (touchMode === 'yaw') {
+      targetYaw -= dx * 0.012;
+    } else if (touchMode === 'pan') {
+      const fwd = new THREE.Vector3(-Math.sin(cameraYaw), 0, -Math.cos(cameraYaw));
+      const right = new THREE.Vector3(Math.cos(cameraYaw), 0, -Math.sin(cameraYaw));
+      const pan = viewSize * 0.0022;
+      targetFocus.addScaledVector(right, -dx * pan).addScaledVector(fwd, dy * pan);
+      targetFocus.x = constrain(targetFocus.x, -45, 45);
+      targetFocus.z = constrain(targetFocus.z, -45, 45);
+    }
+  }, { passive: false });
+
+  canvasEl.addEventListener('touchend', e => {
+    if (!isTouching) return;
+    isTouching = false;
+    if (touchMoveDistance < 10) {
+      handleCanvasClickMove(lastTouchX, lastTouchY);
+    }
+    touchMode = null;
+  }, { passive: true });
+}
+
 // 在神社或繪馬架上方小型噴發櫻花花瓣
 function triggerSakuraBurstAt(target) {
   if (!scene || !target || typeof SakuraBurstEffect !== 'function') return;
   const burstY = target.type === 'shrine' ? 3.2 : 2.1;
   sakuraBursts.push(new SakuraBurstEffect(scene, target.x, burstY, target.z, target.type === 'shrine' ? 42 : 30));
+}
+
+// 清除所有遠端玩家物件
+function clearRemotePlayers() {
+  remotePlayers.forEach(rp => rp.dispose());
+  remotePlayers.clear();
 }
 
 // 連線至多人伺服器（上限 5 人）
@@ -109,6 +170,7 @@ function connectMultiplayer() {
 
     if (msg.type === 'welcome') {
       myPlayerId = msg.id;
+      clearRemotePlayers();
       (msg.players || []).forEach(p => {
         if (p.id === myPlayerId) {
           if (player && p.pos) {
@@ -148,14 +210,13 @@ function connectMultiplayer() {
   });
 
   wsSocket.addEventListener('close', () => {
-    remotePlayers.forEach(rp => rp.dispose());
-    remotePlayers.clear();
+    clearRemotePlayers();
   });
 }
 
 // 新增或更新遠端玩家物件
 function addOrUpdateRemotePlayer(p) {
-  if (!scene || !p || !p.id || typeof RemotePlayer !== 'function') return;
+  if (!scene || !p || !p.id || p.id === myPlayerId || typeof RemotePlayer !== 'function') return;
   let rp = remotePlayers.get(p.id);
   if (!rp) {
     rp = new RemotePlayer(scene, p);
@@ -232,11 +293,13 @@ function createPlayerCustomizationUI() {
       <label style="display:flex;align-items:center;gap:6px;cursor:pointer;"><input id="cfg-pet" type="checkbox" checked /> 帶著寵物</label>
     </div>
     <div style="font-size:11.5px;color:#546e7a;line-height:1.45;border-top:1px solid #eceff1;padding-top:8px;">
-      • 左鍵點擊浮島/拱橋：角色移動<br/>• 按住右鍵拖曳：調整鏡頭位置<br/>• 按 L 鍵：切換黃昏／白天景色
+      • 點擊／左鍵地面：角色移動<br/>• 滑動上方／右鍵拖曳：移動鏡頭<br/>• 滑動下方：轉動視角／L 鍵切換晝夜
     </div>
   `;
   document.body.appendChild(panel);
-  ['mousedown', 'mouseup', 'wheel'].forEach(ev => panel.addEventListener(ev, e => e.stopPropagation()));
+  ['mousedown', 'mouseup', 'wheel', 'touchstart', 'touchmove', 'touchend'].forEach(ev => {
+    panel.addEventListener(ev, e => e.stopPropagation());
+  });
 
   const sync = () => {
     if (!player) return;
@@ -274,7 +337,7 @@ function createInteractionPromptUI() {
   document.body.appendChild(wrap);
 
   const btn = document.getElementById('interaction-action-btn');
-  ['mousedown', 'mouseup'].forEach(ev => btn.addEventListener(ev, e => e.stopPropagation()));
+  ['mousedown', 'mouseup', 'touchstart', 'touchend'].forEach(ev => btn.addEventListener(ev, e => e.stopPropagation()));
   btn.addEventListener('click', () => {
     if (!nearbyInteractable || !player) return;
     wishCount += 1;
