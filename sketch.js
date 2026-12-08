@@ -8,8 +8,13 @@ let isDusk = false, isSceneReady = false;
 let clickableMeshes = [], interactables = [], travelers = [], sakuraBursts = [];
 let nearbyInteractable = null, wishCount = 0;
 let player = null, sakuraPetals = null, targetMarker = null, targetMarkerTimer = 0;
-let wsSocket = null, myPlayerId = null;
+
+// 多人連線狀態與重連計時器
+let wsSocket = null, myPlayerId = null, reconnectTimer = null, manualDisconnect = false;
 const remotePlayers = new Map();
+
+// 角色設定面板縮小／放大狀態
+let isPanelMinimized = false;
 
 // 攝影機與滑鼠／觸控操作狀態
 let viewSize = 36, targetViewSize = 36;
@@ -141,18 +146,37 @@ function clearRemotePlayers() {
   remotePlayers.clear();
 }
 
+// 排程自動重新連線（若伺服器剛喚醒或短暫斷線）
+function scheduleReconnect() {
+  if (manualDisconnect || reconnectTimer) return;
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = null;
+    connectMultiplayer();
+  }, 3000);
+}
+
 // 連線至多人伺服器（上限 5 人）
 function connectMultiplayer() {
   if (!MULTIPLAYER_SERVER_URL || MULTIPLAYER_SERVER_URL.includes('YOUR-SERVER-URL')) {
-    showFeedbackMessage('單機預覽模式：設定 MULTIPLAYER_SERVER_URL 即可啟用多人連線（上限 5 人）');
+    showFeedbackMessage('單機預覽模式：請設定 MULTIPLAYER_SERVER_URL 啟用多人連線');
     return;
   }
 
-  wsSocket = new WebSocket(MULTIPLAYER_SERVER_URL);
+  if (wsSocket && (wsSocket.readyState === WebSocket.OPEN || wsSocket.readyState === WebSocket.CONNECTING)) {
+    return;
+  }
+
+  try {
+    wsSocket = new WebSocket(MULTIPLAYER_SERVER_URL);
+  } catch {
+    scheduleReconnect();
+    return;
+  }
 
   wsSocket.addEventListener('open', () => {
     showFeedbackMessage('已連線至多人伺服器（上限 5 人）');
     sendPlayerConfig();
+    if (player) sendPlayerMove(player.pos);
   });
 
   wsSocket.addEventListener('message', event => {
@@ -164,6 +188,7 @@ function connectMultiplayer() {
     }
 
     if (msg.type === 'room_full') {
+      manualDisconnect = true;
       showFeedbackMessage(`房間已滿（上限 ${msg.maxPlayers || MAX_PLAYERS} 人），目前以單機模式瀏覽`);
       return;
     }
@@ -171,7 +196,9 @@ function connectMultiplayer() {
     if (msg.type === 'welcome') {
       myPlayerId = msg.id;
       clearRemotePlayers();
-      (msg.players || []).forEach(p => {
+      const list = Array.isArray(msg.players) ? msg.players : [];
+      list.forEach(p => {
+        if (!p || !p.id) return;
         if (p.id === myPlayerId) {
           if (player && p.pos) {
             const safe = resolveObstacleCollision(p.pos.x, p.pos.z, 0.36, player.pos);
@@ -182,7 +209,7 @@ function connectMultiplayer() {
           addOrUpdateRemotePlayer(p);
         }
       });
-      showFeedbackMessage(`連線成功！目前在線 ${(msg.players || []).length}/${msg.maxPlayers || MAX_PLAYERS} 人`);
+      showFeedbackMessage(`連線成功！目前在線 ${list.length}/${msg.maxPlayers || MAX_PLAYERS} 人`);
     }
 
     if (msg.type === 'player_joined' && msg.player && msg.player.id !== myPlayerId) {
@@ -191,13 +218,22 @@ function connectMultiplayer() {
     }
 
     if (msg.type === 'player_move' && msg.id && msg.id !== myPlayerId) {
-      const rp = remotePlayers.get(msg.id);
+      let rp = remotePlayers.get(msg.id);
+      if (!rp && msg.pos) {
+        addOrUpdateRemotePlayer({ id: msg.id, pos: msg.pos, config: { nickname: '旅人' } });
+        rp = remotePlayers.get(msg.id);
+      }
       if (rp && msg.pos) rp.setTargetPos(msg.pos);
     }
 
     if (msg.type === 'player_config' && msg.id && msg.id !== myPlayerId) {
-      const rp = remotePlayers.get(msg.id);
-      if (rp && msg.config) rp.applyConfig(msg.config);
+      let rp = remotePlayers.get(msg.id);
+      if (!rp) {
+        addOrUpdateRemotePlayer({ id: msg.id, pos: { x: 14, y: 1.5, z: -12 }, config: msg.config });
+        rp = remotePlayers.get(msg.id);
+      } else if (msg.config) {
+        rp.applyConfig(msg.config);
+      }
     }
 
     if (msg.type === 'player_left' && msg.id) {
@@ -211,6 +247,12 @@ function connectMultiplayer() {
 
   wsSocket.addEventListener('close', () => {
     clearRemotePlayers();
+    wsSocket = null;
+    scheduleReconnect();
+  });
+
+  wsSocket.addEventListener('error', () => {
+    // 交由 close 事件與排程重連處理
   });
 }
 
@@ -229,7 +271,7 @@ function addOrUpdateRemotePlayer(p) {
 
 // 傳送自己的移動目標座標給伺服器
 function sendPlayerMove(dest) {
-  if (wsSocket && wsSocket.readyState === WebSocket.OPEN) {
+  if (wsSocket && wsSocket.readyState === WebSocket.OPEN && dest) {
     wsSocket.send(JSON.stringify({
       type: 'move',
       pos: { x: dest.x, y: dest.y, z: dest.z }
@@ -266,40 +308,92 @@ function toggleDuskMode() {
   }
 }
 
-// 右上角角色設定面板
+// 切換角色設定面板縮小／放大（手機與桌機皆支援）
+function setCustomizationPanelMinimized(minimized) {
+  isPanelMinimized = minimized;
+  const fullBox = document.getElementById('cfg-panel-body');
+  const miniBtn = document.getElementById('cfg-mini-icon-btn');
+  const panel = document.getElementById('cfg-panel-card');
+  if (!fullBox || !miniBtn || !panel) return;
+
+  if (isPanelMinimized) {
+    fullBox.style.display = 'none';
+    miniBtn.style.display = 'flex';
+    panel.style.width = 'auto';
+    panel.style.padding = '0';
+    panel.style.background = 'transparent';
+    panel.style.boxShadow = 'none';
+    panel.style.backdropFilter = 'none';
+  } else {
+    fullBox.style.display = 'block';
+    miniBtn.style.display = 'none';
+    panel.style.width = 'min(248px, calc(100vw - 28px))';
+    panel.style.padding = '14px 16px';
+    panel.style.background = 'rgba(255,255,255,0.92)';
+    panel.style.boxShadow = '0 8px 24px rgba(0,0,0,0.14)';
+    panel.style.backdropFilter = 'blur(8px)';
+  }
+}
+
+// 右上角角色設定面板（支援縮小為圖標，點擊圖標再放大）
 function createPlayerCustomizationUI() {
   const panel = document.createElement('div');
+  panel.id = 'cfg-panel-card';
   panel.style.cssText = `
-    position:fixed;top:14px;right:14px;width:248px;padding:14px 16px;border-radius:14px;
-    background:rgba(255,255,255,0.9);backdrop-filter:blur(8px);box-shadow:0 8px 24px rgba(0,0,0,0.14);
+    position:fixed;top:14px;right:14px;width:min(248px,calc(100vw - 28px));padding:14px 16px;border-radius:14px;
+    background:rgba(255,255,255,0.92);backdrop-filter:blur(8px);box-shadow:0 8px 24px rgba(0,0,0,0.14);
     font-family:"Noto Sans TC","Microsoft JhengHei",sans-serif;font-size:13px;color:#263238;z-index:100;
   `;
+
   panel.innerHTML = `
-    <div style="font-weight:700;font-size:15px;margin-bottom:10px;color:#ad1457;">角色設定</div>
-    <div style="margin-bottom:8px;">
-      <label style="display:block;margin-bottom:3px;font-weight:600;">玩家暱稱</label>
-      <input id="cfg-nickname" type="text" maxlength="12" value="旅人"
-        style="width:100%;box-sizing:border-box;padding:6px 8px;border:1px solid #cfd8dc;border-radius:8px;font-size:13px;" />
-    </div>
-    <div style="display:flex;gap:8px;margin-bottom:8px;">
-      <div style="flex:1;"><label style="display:block;margin-bottom:3px;font-weight:600;">上衣顏色</label>
-        <input id="cfg-shirt" type="color" value="#ec407a" style="width:100%;height:30px;border:none;cursor:pointer;background:transparent;" /></div>
-      <div style="flex:1;"><label style="display:block;margin-bottom:3px;font-weight:600;">頭髮顏色</label>
-        <input id="cfg-hair" type="color" value="#4e342e" style="width:100%;height:30px;border:none;cursor:pointer;background:transparent;" /></div>
-    </div>
-    <div style="display:flex;flex-direction:column;gap:6px;margin-bottom:10px;">
-      <label style="display:flex;align-items:center;gap:6px;cursor:pointer;"><input id="cfg-hat" type="checkbox" /> 戴帽子</label>
-      <label style="display:flex;align-items:center;gap:6px;cursor:pointer;"><input id="cfg-backpack" type="checkbox" /> 背背包</label>
-      <label style="display:flex;align-items:center;gap:6px;cursor:pointer;"><input id="cfg-pet" type="checkbox" checked /> 帶著寵物</label>
-    </div>
-    <div style="font-size:11.5px;color:#546e7a;line-height:1.45;border-top:1px solid #eceff1;padding-top:8px;">
-      • 點擊／左鍵地面：角色移動<br/>• 滑動上方／右鍵拖曳：移動鏡頭<br/>• 滑動下方：轉動視角／L 鍵切換晝夜
+    <button id="cfg-mini-icon-btn" type="button" title="展開角色設定" aria-label="展開角色設定" style="
+      display:none;align-items:center;justify-content:center;width:46px;height:46px;border:none;border-radius:50%;
+      background:linear-gradient(135deg,#ec407a,#ad1457);color:#fff;font-size:20px;
+      box-shadow:0 6px 18px rgba(173,20,87,0.35);cursor:pointer;
+    ">🎨</button>
+
+    <div id="cfg-panel-body">
+      <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:10px;">
+        <div style="font-weight:700;font-size:15px;color:#ad1457;">角色設定</div>
+        <button id="cfg-minimize-btn" type="button" title="縮小視窗" aria-label="縮小視窗" style="
+          width:26px;height:26px;border:none;border-radius:8px;background:#fce4ec;color:#ad1457;
+          font-weight:700;font-size:15px;line-height:1;cursor:pointer;
+        ">－</button>
+      </div>
+      <div style="margin-bottom:8px;">
+        <label style="display:block;margin-bottom:3px;font-weight:600;">玩家暱稱</label>
+        <input id="cfg-nickname" type="text" maxlength="12" value="旅人"
+          style="width:100%;box-sizing:border-box;padding:6px 8px;border:1px solid #cfd8dc;border-radius:8px;font-size:13px;" />
+      </div>
+      <div style="display:flex;gap:8px;margin-bottom:8px;">
+        <div style="flex:1;"><label style="display:block;margin-bottom:3px;font-weight:600;">衣服顏色</label>
+          <input id="cfg-shirt" type="color" value="#ec407a" style="width:100%;height:32px;border:none;cursor:pointer;background:transparent;" /></div>
+        <div style="flex:1;"><label style="display:block;margin-bottom:3px;font-weight:600;">頭髮顏色</label>
+          <input id="cfg-hair" type="color" value="#4e342e" style="width:100%;height:32px;border:none;cursor:pointer;background:transparent;" /></div>
+      </div>
+      <div style="display:flex;flex-direction:column;gap:6px;margin-bottom:10px;">
+        <label style="display:flex;align-items:center;gap:6px;cursor:pointer;"><input id="cfg-hat" type="checkbox" /> 戴帽子</label>
+        <label style="display:flex;align-items:center;gap:6px;cursor:pointer;"><input id="cfg-backpack" type="checkbox" /> 背背包</label>
+        <label style="display:flex;align-items:center;gap:6px;cursor:pointer;"><input id="cfg-pet" type="checkbox" checked /> 帶著寵物</label>
+      </div>
+      <div style="font-size:11.5px;color:#546e7a;line-height:1.45;border-top:1px solid #eceff1;padding-top:8px;">
+        • 點擊／左鍵地面：角色移動<br/>• 滑動上方／右鍵拖曳：移動鏡頭<br/>• 滑動下方：轉動視角／L 鍵切換晝夜
+      </div>
     </div>
   `;
+
   document.body.appendChild(panel);
   ['mousedown', 'mouseup', 'wheel', 'touchstart', 'touchmove', 'touchend'].forEach(ev => {
     panel.addEventListener(ev, e => e.stopPropagation());
   });
+
+  document.getElementById('cfg-minimize-btn').addEventListener('click', () => setCustomizationPanelMinimized(true));
+  document.getElementById('cfg-mini-icon-btn').addEventListener('click', () => setCustomizationPanelMinimized(false));
+
+  // 在窄螢幕手機上預設縮小為圖標，方便看全畫面，點圖標即可展開
+  if ((window.innerWidth || windowWidth || 800) <= 640) {
+    setCustomizationPanelMinimized(true);
+  }
 
   const sync = () => {
     if (!player) return;
@@ -313,6 +407,7 @@ function createPlayerCustomizationUI() {
     });
     sendPlayerConfig();
   };
+
   ['cfg-nickname', 'cfg-shirt', 'cfg-hair', 'cfg-hat', 'cfg-backpack', 'cfg-pet'].forEach(id => {
     const el = document.getElementById(id);
     el.addEventListener('input', sync);
