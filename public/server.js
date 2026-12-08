@@ -38,6 +38,19 @@ function broadcast(payload, excludeSocket = null) {
   });
 }
 
+// 清理並驗證客戶端傳來的角色設定
+function sanitizeConfig(incoming = {}) {
+  const rawNick = typeof incoming.nickname === 'string' ? incoming.nickname.trim().slice(0, 12) : '';
+  return {
+    nickname: rawNick || '旅人',
+    shirtColor: typeof incoming.shirtColor === 'string' ? incoming.shirtColor : '#ec407a',
+    hairColor: typeof incoming.hairColor === 'string' ? incoming.hairColor : '#4e342e',
+    hasHat: Boolean(incoming.hasHat),
+    hasBackpack: Boolean(incoming.hasBackpack),
+    hasPet: incoming.hasPet !== undefined ? Boolean(incoming.hasPet) : true
+  };
+}
+
 // 處理 WebSocket 連線
 wss.on('connection', ws => {
   // 超過 5 人上限則拒絕連線並關閉
@@ -47,9 +60,9 @@ wss.on('connection', ws => {
     return;
   }
 
-  // 建立新玩家初始資料（略微錯開出生點避免重疊）
+  // 建立新玩家初始資料（固定初始暱稱為「旅人」，略微錯開出生點避免重疊）
   const id = `player_${nextPlayerId++}`;
-  const offset = (players.size - 2) * 1.1;
+  const offset = (players.size - 2) * 0.9;
   const playerData = {
     id,
     pos: { x: 14 + offset, y: 1.5, z: -12 },
@@ -88,19 +101,20 @@ wss.on('connection', ws => {
       return;
     }
 
-    // 更新移動位置
+    // 更新移動座標
     if (msg.type === 'move' && msg.pos) {
-      me.pos = {
-        x: Number(msg.pos.x) || me.pos.x,
-        y: Number(msg.pos.y) || me.pos.y,
-        z: Number(msg.pos.z) || me.pos.z
-      };
-      broadcast({ type: 'player_move', id: me.id, pos: me.pos }, ws);
+      const nx = Number(msg.pos.x);
+      const ny = Number(msg.pos.y);
+      const nz = Number(msg.pos.z);
+      if (Number.isFinite(nx) && Number.isFinite(ny) && Number.isFinite(nz)) {
+        me.pos = { x: nx, y: ny, z: nz };
+        broadcast({ type: 'player_move', id: me.id, pos: me.pos }, ws);
+      }
     }
 
     // 更新角色外觀與暱稱
     if (msg.type === 'config' && msg.config) {
-      me.config = { ...me.config, ...msg.config };
+      me.config = sanitizeConfig(msg.config);
       broadcast({ type: 'player_config', id: me.id, config: me.config }, ws);
     }
   });
@@ -111,6 +125,14 @@ wss.on('connection', ws => {
     if (!leftPlayer) return;
     players.delete(ws);
     broadcast({ type: 'player_left', id: leftPlayer.id });
+  });
+
+  // 發生連線錯誤時安全移除
+  ws.on('error', () => {
+    const errPlayer = players.get(ws);
+    if (!errPlayer) return;
+    players.delete(ws);
+    broadcast({ type: 'player_left', id: errPlayer.id });
   });
 });
 
