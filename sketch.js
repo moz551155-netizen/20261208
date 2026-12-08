@@ -1,5 +1,5 @@
 // 多人連線設定（請將下方網址替換為部署 server.js 後取得的 wss:// 網址；本機測試可用 ws://localhost:3000）
-const MULTIPLAYER_SERVER_URL = 'wss://YOUR-SERVER-URL.onrender.com';
+const MULTIPLAYER_SERVER_URL = 'wss://sakura-island-server.onrender.com';
 const MAX_PLAYERS = 5;
 
 // Three.js 與互動狀態變數
