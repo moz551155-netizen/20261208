@@ -54,7 +54,7 @@ wss.on('connection', ws => {
     id,
     pos: { x: 14 + offset, y: 1.5, z: -12 },
     config: {
-      nickname: `旅人${id.split('_')[1]}`,
+      nickname: '旅人',
       shirtColor: '#ec407a',
       hairColor: '#4e342e',
       hasHat: false,
@@ -88,7 +88,7 @@ wss.on('connection', ws => {
       return;
     }
 
-    // 更新移動目標或位置
+    // 更新移動位置
     if (msg.type === 'move' && msg.pos) {
       me.pos = {
         x: Number(msg.pos.x) || me.pos.x,
