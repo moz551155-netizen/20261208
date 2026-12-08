@@ -1,0 +1,13 @@
+{
+  "name": "sakura-island-multiplayer",
+  "version": "1.0.0",
+  "description": "櫻花浮島多人連線伺服器（上限 5 人）",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "express": "^4.21.1",
+    "ws": "^8.18.0"
+  }
+}
